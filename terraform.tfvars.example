@@ -1,0 +1,13 @@
+aws_region         = "us-east-1"
+backup_bucket_name = "replace-with-globally-unique-backup-bucket-name"
+
+# Copy only the named prefixes. Use [] to include every key in an allowed bucket.
+source_bucket_prefixes = {
+  "replace-with-source-bucket" = ["exports/", "daily/"]
+}
+
+# This remains false until you deliberately enable instance stopping.
+enable_idle_stopping = false
+
+# Optional: create an SNS topic and add its ARN here.
+alarm_actions = []

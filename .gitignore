@@ -1,0 +1,9 @@
+.terraform/
+terraform.tfstate
+terraform.tfstate.*
+crash.log
+build/*.zip
+*.tfvars
+!terraform.tfvars.example
+__pycache__/
+*.py[cod]
