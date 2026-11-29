@@ -8,6 +8,8 @@ data "archive_file" "lambda" {
 }
 
 locals {
+  backup_prefix = "scheduled-backups"
+
   function_names = {
     snapshots = "${var.project_name}-snapshots"
     s3_backup = "${var.project_name}-s3-backup"
@@ -66,11 +68,22 @@ locals {
       }
     ]
 
-    s3_backup = [{
-      Effect   = "Allow"
-      Action   = ["s3:PutObject"]
-      Resource = "arn:${data.aws_partition.current.partition}:s3:::${var.backup_bucket_name}/*"
-    }]
+    s3_backup = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:PutObjectTagging", "s3:AbortMultipartUpload"]
+        Resource = "arn:${data.aws_partition.current.partition}:s3:::${var.backup_bucket_name}/*"
+      },
+      {
+        # Listing the copies is how unchanged objects are skipped.
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = "arn:${data.aws_partition.current.partition}:s3:::${var.backup_bucket_name}"
+        Condition = {
+          StringLike = { "s3:prefix" = ["${local.backup_prefix}/*"] }
+        }
+      }
+    ]
 
     idle_scan = [
       {
@@ -100,18 +113,19 @@ locals {
     snapshots = {
       description = "Create tagged EBS volume snapshots and prune this project's expired snapshots."
       environment = {
-        JOB                     = "snapshots"
-        PROJECT_NAME            = var.project_name
-        SNAPSHOT_RETENTION_DAYS = tostring(var.snapshot_retention_days)
+        JOB                      = "snapshots"
+        PROJECT_NAME             = var.project_name
+        SNAPSHOT_RETENTION_DAYS  = tostring(var.snapshot_retention_days)
+        MIN_SNAPSHOTS_PER_VOLUME = tostring(var.min_snapshots_per_volume)
       }
     }
     s3_backup = {
-      description = "Copy allowlisted S3 prefixes to dated keys in the versioned backup bucket."
+      description = "Copy new and changed objects from allowlisted S3 prefixes to the versioned backup bucket."
       environment = {
         JOB                    = "s3_backup"
         PROJECT_NAME           = var.project_name
         BACKUP_BUCKET          = var.backup_bucket_name
-        BACKUP_PREFIX          = "scheduled-backups"
+        BACKUP_PREFIX          = local.backup_prefix
         SOURCE_BUCKET_PREFIXES = jsonencode(var.source_bucket_prefixes)
         MAX_OBJECTS_PER_RUN    = tostring(var.max_objects_per_run)
       }
@@ -175,10 +189,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "backups" {
 
     filter {}
 
-    expiration {
-      days = var.object_retention_days
-    }
-
+    # Keys are stable, so the current version is the backup and must not expire.
     noncurrent_version_expiration {
       noncurrent_days = var.object_retention_days
     }
@@ -274,7 +285,7 @@ resource "aws_iam_role_policy" "source_bucket_read" {
     Version = "2012-10-17"
     Statement = [{
       Effect = "Allow"
-      Action = ["s3:GetObject"]
+      Action = ["s3:GetObject", "s3:GetObjectTagging"]
       Resource = [
         for prefix in(length(each.value) == 0 ? [""] : each.value) :
         "arn:${data.aws_partition.current.partition}:s3:::${each.key}/${prefix}*"

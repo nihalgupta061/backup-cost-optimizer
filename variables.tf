@@ -70,8 +70,19 @@ variable "snapshot_retention_days" {
   }
 }
 
+variable "min_snapshots_per_volume" {
+  description = "Newest completed snapshots of each volume that expiry never deletes."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = var.min_snapshots_per_volume >= 1 && var.min_snapshots_per_volume <= 100 && floor(var.min_snapshots_per_volume) == var.min_snapshots_per_volume
+    error_message = "min_snapshots_per_volume must be between 1 and 100."
+  }
+}
+
 variable "object_retention_days" {
-  description = "Current and noncurrent S3 backup object retention period."
+  description = "Days to keep superseded versions of backup objects. The current copy does not expire."
   type        = number
   default     = 90
 
@@ -82,7 +93,7 @@ variable "object_retention_days" {
 }
 
 variable "max_objects_per_run" {
-  description = "Hard upper bound on objects copied by one S3 backup invocation. The Lambda reports an error if more are found."
+  description = "Upper bound on objects copied by one S3 backup invocation. The Lambda reports an error while objects remain; the next run continues."
   type        = number
   default     = 500
 
