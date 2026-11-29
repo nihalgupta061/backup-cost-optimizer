@@ -350,6 +350,17 @@ resource "aws_lambda_permission" "eventbridge" {
   source_arn    = aws_cloudwatch_event_rule.job[each.key].arn
 }
 
+resource "aws_sns_topic" "alerts" {
+  name = "${var.project_name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alarm_email" {
+  count     = var.alarm_email == "" ? 0 : 1
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alarm_email
+}
+
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   for_each            = local.jobs
   alarm_name          = "${local.function_names[each.key]}-errors"
@@ -362,7 +373,7 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = var.alarm_actions
+  alarm_actions       = concat([aws_sns_topic.alerts.arn], var.alarm_actions)
   dimensions = {
     FunctionName = aws_lambda_function.job[each.key].function_name
   }

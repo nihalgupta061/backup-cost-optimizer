@@ -9,5 +9,8 @@ source_bucket_prefixes = {
 # This remains false until you deliberately enable instance stopping.
 enable_idle_stopping = false
 
-# Optional: create an SNS topic and add its ARN here.
+# Optional: receive job failure alarms by email (confirm the SNS message).
+alarm_email = ""
+
+# Optional: additional SNS topic ARNs.
 alarm_actions = []

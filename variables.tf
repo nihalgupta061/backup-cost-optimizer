@@ -186,8 +186,15 @@ variable "log_retention_days" {
   }
 }
 
+variable "alarm_email" {
+  description = "Optional email address subscribed to the alerts topic. Leave empty to create the topic without a subscription."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "alarm_actions" {
-  description = "Optional SNS topic ARNs to notify when a scheduled Lambda reports an error. Leave empty until a topic is configured."
+  description = "Additional SNS topic ARNs to notify when a scheduled Lambda reports an error."
   type        = list(string)
   default     = []
 }

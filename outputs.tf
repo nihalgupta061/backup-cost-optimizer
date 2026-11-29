@@ -8,6 +8,11 @@ output "lambda_function_names" {
   value       = { for job, function in aws_lambda_function.job : job => function.function_name }
 }
 
+output "alerts_topic_arn" {
+  description = "SNS topic that receives scheduled-job error alarms."
+  value       = aws_sns_topic.alerts.arn
+}
+
 output "lambda_error_alarms" {
   description = "CloudWatch alarms for scheduled Lambda invocation errors."
   value       = { for job, alarm in aws_cloudwatch_metric_alarm.lambda_errors : job => alarm.alarm_name }
