@@ -35,10 +35,20 @@ locals {
           StringEquals = { "ec2:ResourceTag/Backup" = "true" }
         }
       },
+      # CreateSnapshot is checked against the new snapshot as well as the volume.
+      # Snapshot ARNs have no account ID.
+      {
+        Effect   = "Allow"
+        Action   = ["ec2:CreateSnapshot"]
+        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}::snapshot/*"
+        Condition = {
+          StringEquals = { "aws:RequestTag/ManagedBy" = var.project_name }
+        }
+      },
       {
         Effect   = "Allow"
         Action   = ["ec2:CreateTags"]
-        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:snapshot/*"
+        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}::snapshot/*"
         Condition = {
           StringEquals = {
             "ec2:CreateAction"         = "CreateSnapshot"
@@ -49,7 +59,7 @@ locals {
       {
         Effect   = "Allow"
         Action   = ["ec2:DeleteSnapshot"]
-        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:snapshot/*"
+        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}::snapshot/*"
         Condition = {
           StringEquals = { "ec2:ResourceTag/ManagedBy" = var.project_name }
         }
