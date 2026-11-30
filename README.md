@@ -3,7 +3,7 @@
 Terraform provisions three scheduled Python Lambda functions with separate IAM roles:
 
 1. **EBS snapshots** for attached volumes explicitly tagged `Backup=true`, with snapshot ownership, source, date, and expiration tags. The same daily job removes only expired snapshots tagged as managed by this project.
-2. **S3 object copies** for explicitly allowlisted buckets and prefixes. Each run copies the latest visible object versions under a dated prefix in a private, versioned destination bucket.
+2. **S3 object copies** for explicitly allowlisted buckets and prefixes. Each run copies new and changed objects to stable keys in a private, versioned destination bucket.
 3. **Idle EC2 scan** that reviews opted-in instances and stops a bounded number only when CloudWatch has a nearly complete low-CPU window. It runs in observe-only mode until `enable_idle_stopping = true`.
 
 The source data shape is explicit: Terraform receives a map of source bucket names to allowed key prefixes; each Lambda has one job and one role. That keeps S3 read permissions separate from snapshot deletion and EC2 stop permissions.
@@ -13,6 +13,8 @@ The source data shape is explicit: Terraform receives a map of source bucket nam
 ```text
 .
 ├── lambda/lambda_function.py     # Job dispatcher and three scheduled handlers
+├── scripts/invoke.sh             # Run one job on demand (Bash, AWS CLI)
+├── tests/                        # pytest with moto
 ├── main.tf                       # S3 destination, roles, functions, schedules, alarms
 ├── variables.tf                  # Region, allowlists, schedules, retention, safety caps
 ├── outputs.tf
@@ -29,18 +31,31 @@ Prerequisites: Terraform 1.6+, AWS CLI, an AWS identity allowed to create the li
 3. Keep `enable_idle_stopping = false` for the first apply. Configure the reviewable schedule and retention values.
 4. Run `terraform init`, `terraform plan`, inspect the IAM policies and planned bucket lifecycle, then `terraform apply`.
 5. Tag only intended EBS volumes with `Backup=true`. Tag only disposable EC2 instances that may be stopped with `AutoStop=true`; optional `DoNotStop=true` protects an instance. The function also skips any instance carrying the Auto Scaling group tag.
-6. Review CloudWatch logs and Lambda error alarms. The idle scanner will log candidates while observe-only mode is active. Set `enable_idle_stopping = true` and apply again only after checking the candidates.
+6. Set `alarm_email` to receive job failures, and confirm the SNS message. Review CloudWatch logs and Lambda error alarms. The idle scanner will log candidates while observe-only mode is active. Set `enable_idle_stopping = true` and apply again only after checking the candidates.
 
 The example file has a deliberately invalid source bucket placeholder. Replace or remove it before planning. If no S3 source bucket is needed, use `source_bucket_prefixes = {}`.
+
+## Run a job on demand
+
+```bash
+scripts/invoke.sh idle-scan            # or snapshots, s3-backup
+scripts/invoke.sh s3-backup my-project # when project_name differs from the default
+```
+
+This runs the deployed job for real with its configured settings. The script exits non-zero if the function reports an error.
 
 ## Safety and retention
 
 - The snapshot handler discovers **volumes**, not instances, and only snapshots attached volumes with the explicit `Backup=true` tag. It does not snapshot every volume in the account.
 - Snapshots are EBS-managed recovery points. AWS does not expose EBS snapshots as ordinary objects to copy into this project's S3 bucket. The S3 job separately copies selected S3 data.
-- Snapshot deletion is limited by IAM to snapshots carrying `ManagedBy=backup-cost-optimizer`; the code also retains malformed/legacy snapshots without a valid `ExpiresAt` tag and logs them for review. A snapshot referenced by an AMI may not be deletable; that failure is logged without removing other snapshots.
-- S3 copies contain the latest object data under `scheduled-backups/<source-bucket>/<UTC-date>/<source-key>`. This is not a version-aware S3 replication service and does not preserve source ACLs, object tags, or historical versions. Very large buckets, high object counts, objects over the single-copy limit, and strict RPO/RTO needs should use AWS Backup, S3 Replication, DataSync, or a multipart-copy workflow instead.
-- One S3 invocation has a configurable object cap. If a run exceeds it, the function reports an error after copying up to the cap, making partial work visible in CloudWatch. Repeated copies for the same UTC date overwrite the same backup keys.
-- Destination bucket versioning, AES-256 server-side encryption, public access blocking, bucket-owner ownership, TLS-only access, and lifecycle expiration are enabled. Current objects expire after `object_retention_days`; old object versions also expire after that many noncurrent days. Lifecycle processing is asynchronous.
+- Snapshot deletion is limited by IAM to snapshots carrying this project's `ManagedBy` tag. The code retains snapshots without a valid `ExpiresAt` tag and logs them for review.
+- Expiry never deletes the newest `min_snapshots_per_volume` (default 3) completed snapshots of a volume. This also means the last snapshots of a deleted or untagged volume stay, and keep costing money, until you delete them.
+- A snapshot used by a registered AMI is retained and logged. Any other failed snapshot or deletion lets the remaining volumes finish, then fails the job.
+- S3 copies are stored as `scheduled-backups/<source-bucket>/<source-key>`. An object is skipped when its copy is newer than the source. A source object overwritten while it is being copied can be missed until it changes again.
+- Deleting a source object does not delete its copy. Overwritten copies become old versions and expire after `object_retention_days` as noncurrent versions; current copies do not expire.
+- This is not S3 replication and does not copy ACLs or historical versions. Objects of 8 MB or more are copied in parts: their tags are not copied, and metadata preservation depends on the boto3 version in the Lambda runtime. Archived (Glacier) objects cannot be copied without a restore and are reported as failures. Large datasets and strict RPO/RTO needs call for AWS Backup, S3 Replication or DataSync.
+- One S3 invocation copies at most `max_objects_per_run` objects. While objects remain, the run reports an error and the next run, including Lambda's automatic retries, continues where it stopped.
+- Destination bucket versioning, AES-256 server-side encryption, public access blocking, bucket-owner ownership, TLS-only access, and a lifecycle rule for old versions are enabled. Lifecycle processing is asynchronous.
 - Idle decisions require at least 80% of the expected five-minute CloudWatch CPU samples and every returned average must be at or below the threshold. Missing telemetry, young instances, Auto Scaling instances, and `DoNotStop=true` instances are skipped. Stop calls are capped by `max_instances_to_stop_per_run` and are disabled by default.
 - The scanner never terminates instances. A stopped instance may still incur EBS, Elastic IP, or other attached-resource charges. This is not a general-purpose scheduler and should not be enabled on production workloads without workload-owner approval.
 - EBS snapshots, S3 storage/requests, Lambda invocations, CloudWatch Logs, and alarms can incur charges. Retention limits storage but does not guarantee a specific bill reduction.
@@ -52,11 +67,21 @@ The example file has a deliberately invalid source bucket placeholder. Replace o
 - [ ] Globally unique backup bucket name
 - [ ] Source bucket allowlist and prefixes
 - [ ] KMS permissions for customer-managed encrypted EBS volumes, if used
-- [ ] SNS topic ARN for alarm notifications, if desired
+- [ ] Alarm email address or extra SNS topic ARNs, if desired
+- [ ] KMS permissions for KMS-encrypted source objects, if used
 - [ ] Chosen retention, schedules, CPU threshold, and opt-in resource tags
 - [ ] IAM review, plan review, deployment, and observed run evidence
 
 No AWS credentials, account IDs, source buckets, notifications, apply, or deployment evidence are included in this repository.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+The tests run the jobs against [moto](https://github.com/getmoto/moto), an in-memory AWS stand-in that does not enforce IAM. The IAM tests only check the policy text. The GitHub Actions workflow also runs `shellcheck`, `terraform fmt -check` and `terraform validate`.
 
 ## Tear down
 

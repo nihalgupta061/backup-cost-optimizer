@@ -6,10 +6,12 @@ import json
 import logging
 import math
 import os
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 import boto3
+from botocore.exceptions import ClientError
 
 LOG = logging.getLogger()
 LOG.setLevel(logging.INFO)
@@ -45,14 +47,17 @@ def run_snapshot_job(now: datetime | None = None) -> dict[str, int]:
     today = now.date().isoformat()
     retention_days = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "30"))
     delete_before = now - timedelta(days=retention_days)
+    keep_newest = int(os.environ.get("MIN_SNAPSHOTS_PER_VOLUME", "3"))
 
     existing_by_volume: set[str] = set()
     snapshots_created = 0
     snapshots_deleted = 0
     snapshots_skipped = 0
+    failures = 0
 
     # Only this tool's snapshots are considered for idempotency or deletion.
     owned_snapshots = list(iter_snapshots())
+    protected = _newest_completed(owned_snapshots, keep_newest)
     for snapshot in owned_snapshots:
         tags = _tags_to_dict(snapshot.get("Tags", []))
         volume_id = tags.get("SourceVolumeId")
@@ -61,14 +66,19 @@ def run_snapshot_job(now: datetime | None = None) -> dict[str, int]:
 
         expires_at = _parse_utc(tags.get("ExpiresAt"))
         if expires_at and expires_at <= now:
+            if snapshot["SnapshotId"] in protected:
+                continue
             try:
                 ec2.delete_snapshot(SnapshotId=snapshot["SnapshotId"])
                 snapshots_deleted += 1
                 LOG.info("Deleted expired managed snapshot_id=%s", snapshot["SnapshotId"])
-            except Exception:
-                # A snapshot referenced by a registered AMI, for example, cannot be
-                # deleted. Keep the invocation moving and leave the failure visible.
-                LOG.exception("Could not delete expired snapshot_id=%s", snapshot["SnapshotId"])
+            except ClientError as error:
+                if error.response["Error"]["Code"] == "InvalidSnapshot.InUse":
+                    # A registered AMI still needs it. That is expected, not a failure.
+                    LOG.warning("Retaining snapshot used by an AMI snapshot_id=%s", snapshot["SnapshotId"])
+                else:
+                    failures += 1
+                    LOG.exception("Could not delete expired snapshot_id=%s", snapshot["SnapshotId"])
         elif not expires_at:
             # Don't guess at ownership age for legacy/malformed snapshots.
             created = snapshot.get("StartTime")
@@ -92,31 +102,55 @@ def run_snapshot_job(now: datetime | None = None) -> dict[str, int]:
             attachments = volume.get("Attachments", [])
             source_instance_id = attachments[0].get("InstanceId", "unknown") if attachments else "unknown"
             expires_at = (now + timedelta(days=retention_days)).replace(microsecond=0).isoformat()
-            ec2.create_snapshot(
-                VolumeId=volume_id,
-                Description=f"{MANAGED_BY} daily backup of {volume_id} on {today}",
-                TagSpecifications=[
-                    {
-                        "ResourceType": "snapshot",
-                        "Tags": [
-                            {"Key": "ManagedBy", "Value": MANAGED_BY},
-                            {"Key": "SourceVolumeId", "Value": volume_id},
-                            {"Key": "SourceInstanceId", "Value": source_instance_id},
-                            {"Key": "BackupDate", "Value": today},
-                            {"Key": "ExpiresAt", "Value": expires_at},
-                            {"Key": "Name", "Value": f"{MANAGED_BY}-{volume_id}-{today}"},
-                        ],
-                    }
-                ],
-            )
+            try:
+                ec2.create_snapshot(
+                    VolumeId=volume_id,
+                    Description=f"{MANAGED_BY} daily backup of {volume_id} on {today}",
+                    TagSpecifications=[
+                        {
+                            "ResourceType": "snapshot",
+                            "Tags": [
+                                {"Key": "ManagedBy", "Value": MANAGED_BY},
+                                {"Key": "SourceVolumeId", "Value": volume_id},
+                                {"Key": "SourceInstanceId", "Value": source_instance_id},
+                                {"Key": "BackupDate", "Value": today},
+                                {"Key": "ExpiresAt", "Value": expires_at},
+                                {"Key": "Name", "Value": f"{MANAGED_BY}-{volume_id}-{today}"},
+                            ],
+                        }
+                    ],
+                )
+            except ClientError:
+                failures += 1
+                LOG.exception("Could not snapshot volume_id=%s", volume_id)
+                continue
             existing_by_volume.add(volume_id)
             snapshots_created += 1
             LOG.info("Created snapshot for volume_id=%s source_instance_id=%s", volume_id, source_instance_id)
 
-    return {
+    result = {
         "snapshots_created": snapshots_created,
         "snapshots_deleted": snapshots_deleted,
         "snapshots_skipped_existing": snapshots_skipped,
+    }
+    if failures:
+        # Raising marks the invocation as failed, which triggers the error alarm.
+        # A retry is safe: volumes already snapshotted today are skipped.
+        raise RuntimeError(f"Snapshot job had {failures} failed operation(s); completed work: {result}")
+    return result
+
+
+def _newest_completed(snapshots: list[dict[str, Any]], count: int) -> set[str]:
+    """IDs of each volume's newest completed snapshots. Expiry never deletes these."""
+    by_volume: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for snapshot in snapshots:
+        if snapshot.get("State") == "completed":
+            tags = _tags_to_dict(snapshot.get("Tags", []))
+            by_volume[tags.get("SourceVolumeId") or snapshot["VolumeId"]].append(snapshot)
+    return {
+        snapshot["SnapshotId"]
+        for group in by_volume.values()
+        for snapshot in sorted(group, key=lambda item: item["StartTime"], reverse=True)[:count]
     }
 
 
@@ -131,51 +165,61 @@ def iter_snapshots() -> Iterator[dict[str, Any]]:
 
 
 def run_s3_backup_job() -> dict[str, int]:
-    """Copy allowlisted latest object versions into a dated destination prefix."""
+    """Keep a current copy of each allowlisted object in the versioned backup bucket."""
     destination_bucket = os.environ["BACKUP_BUCKET"]
     backup_prefix = os.environ.get("BACKUP_PREFIX", "scheduled-backups").strip("/")
     source_bucket_prefixes: dict[str, list[str]] = json.loads(os.environ.get("SOURCE_BUCKET_PREFIXES", "{}"))
     max_objects = int(os.environ.get("MAX_OBJECTS_PER_RUN", "500"))
-    run_date = datetime.now(timezone.utc).date().isoformat()
-    copied = 0
-    empty_prefixes = 0
+    copied = unchanged = failed = remaining = empty_prefixes = 0
 
     if not source_bucket_prefixes:
         LOG.warning("No source buckets configured; nothing to copy")
-        return {"objects_copied": 0, "empty_prefixes": 0}
     if destination_bucket in source_bucket_prefixes:
         raise ValueError("The destination backup bucket cannot also be a source bucket")
 
     for source_bucket, prefixes in sorted(source_bucket_prefixes.items()):
+        destination_root = "/".join(part for part in [backup_prefix, source_bucket] if part) + "/"
         # An empty list intentionally means the entire bucket. Every source bucket
         # must be listed in Terraform's explicit IAM allowlist.
-        effective_prefixes = prefixes or [""]
-        for source_prefix in effective_prefixes:
-            paginator = s3.get_paginator("list_objects_v2")
+        for source_prefix in prefixes or [""]:
+            copied_at = {
+                item["Key"]: item["LastModified"]
+                for item in _iter_objects(destination_bucket, destination_root + source_prefix)
+            }
             found_in_prefix = False
-            for page in paginator.paginate(Bucket=source_bucket, Prefix=source_prefix):
-                for item in page.get("Contents", []):
-                    found_in_prefix = True
-                    if copied >= max_objects:
-                        raise RuntimeError(
-                            f"S3 copy reached MAX_OBJECTS_PER_RUN={max_objects}; increase the reviewed limit or use a bulk backup service"
-                        )
-
-                    source_key = item["Key"]
-                    destination_key = "/".join(
-                        part for part in [backup_prefix, source_bucket, run_date, source_key] if part
-                    )
-                    s3.copy_object(
-                        Bucket=destination_bucket,
-                        Key=destination_key,
-                        CopySource={"Bucket": source_bucket, "Key": source_key},
-                    )
-                    copied += 1
+            for item in _iter_objects(source_bucket, source_prefix):
+                found_in_prefix = True
+                source_key = item["Key"]
+                destination_key = destination_root + source_key
+                # S3 timestamps have one-second resolution, so a tie is copied again.
+                if destination_key in copied_at and copied_at[destination_key] > item["LastModified"]:
+                    unchanged += 1
+                elif copied >= max_objects:
+                    remaining += 1
+                else:
+                    try:
+                        # The managed copy switches to multipart for large objects.
+                        s3.copy({"Bucket": source_bucket, "Key": source_key}, destination_bucket, destination_key)
+                        copied += 1
+                    except Exception:
+                        failed += 1
+                        LOG.exception("Could not copy bucket=%s key=%s", source_bucket, source_key)
 
             if not found_in_prefix:
                 empty_prefixes += 1
 
-    return {"objects_copied": copied, "empty_prefixes": empty_prefixes}
+    result = {"objects_copied": copied, "objects_unchanged": unchanged, "empty_prefixes": empty_prefixes}
+    if failed or remaining:
+        raise RuntimeError(
+            f"S3 backup incomplete: failed={failed} still_to_copy={remaining} "
+            f"(MAX_OBJECTS_PER_RUN={max_objects}); completed work: {result}"
+        )
+    return result
+
+
+def _iter_objects(bucket: str, prefix: str) -> Iterator[dict[str, Any]]:
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        yield from page.get("Contents", [])
 
 
 def run_idle_scan_job(now: datetime | None = None) -> dict[str, int]:

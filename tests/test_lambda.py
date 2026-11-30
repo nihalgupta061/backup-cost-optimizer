@@ -1,0 +1,241 @@
+"""Behaviour of the scheduled jobs against moto's in-memory AWS."""
+
+import importlib.util
+import json
+import pathlib
+import time
+from datetime import datetime, timedelta, timezone
+
+import boto3
+import pytest
+from botocore.exceptions import ClientError
+from moto import mock_aws
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NOW = datetime.now(timezone.utc)
+
+
+@pytest.fixture
+def job(monkeypatch):
+    environment = {
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": "testing",
+        "BACKUP_BUCKET": "backups",
+        "SOURCE_BUCKET_PREFIXES": json.dumps({"source": ["exports/"]}),
+    }
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    with mock_aws():
+        spec = importlib.util.spec_from_file_location("lambda_function", ROOT / "lambda" / "lambda_function.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+
+
+def failing(method, when, code):
+    """Wrap an AWS client method so that calls matching `when` raise an AWS error."""
+
+    def call(*args, **kwargs):
+        if when(args, kwargs):
+            raise ClientError({"Error": {"Code": code, "Message": "simulated"}}, method.__name__)
+        return method(*args, **kwargs)
+
+    return call
+
+
+# S3 backup
+
+
+def seed(count, body=b"data"):
+    s3 = boto3.client("s3")
+    s3.create_bucket(Bucket="source")
+    s3.create_bucket(Bucket="backups")
+    for number in range(count):
+        s3.put_object(Bucket="source", Key=f"exports/{number}.txt", Body=body)
+    time.sleep(1.1)  # S3 timestamps have one-second resolution.
+    return s3
+
+
+def backed_up(s3):
+    """Source keys that have a copy in the backup bucket."""
+    contents = s3.list_objects_v2(Bucket="backups").get("Contents", [])
+    return {"exports/" + item["Key"].rsplit("/", 1)[1] for item in contents}
+
+
+def test_capped_runs_make_progress_until_everything_is_backed_up(job, monkeypatch):
+    s3 = seed(8)
+    monkeypatch.setenv("MAX_OBJECTS_PER_RUN", "5")
+
+    with pytest.raises(RuntimeError):
+        job.run_s3_backup_job()
+    second = job.run_s3_backup_job()
+
+    assert second["objects_copied"] == 3
+    assert len(backed_up(s3)) == 8
+
+
+def test_only_new_or_changed_objects_are_copied(job):
+    s3 = seed(2)
+    assert job.run_s3_backup_job()["objects_copied"] == 2
+    assert job.run_s3_backup_job()["objects_copied"] == 0
+
+    time.sleep(1.1)
+    s3.put_object(Bucket="source", Key="exports/1.txt", Body=b"changed")
+
+    assert job.run_s3_backup_job()["objects_copied"] == 1
+    copy = s3.get_object(Bucket="backups", Key="scheduled-backups/source/exports/1.txt")
+    assert copy["Body"].read() == b"changed"
+
+
+def test_one_failing_object_does_not_stop_the_others(job, monkeypatch):
+    s3 = seed(3)
+
+    def first_object(args, kwargs):
+        source = kwargs.get("CopySource") or args[0]
+        return source["Key"] == "exports/0.txt"
+
+    for name in ("copy", "copy_object"):
+        monkeypatch.setattr(job.s3, name, failing(getattr(job.s3, name), first_object, "AccessDenied"))
+
+    with pytest.raises(RuntimeError):
+        job.run_s3_backup_job()
+
+    assert backed_up(s3) == {"exports/1.txt", "exports/2.txt"}
+
+
+def test_multipart_sized_objects_are_copied(job):
+    body = b"x" * (9 * 1024 * 1024)
+    s3 = seed(1, body)
+
+    assert job.run_s3_backup_job()["objects_copied"] == 1
+    contents = s3.list_objects_v2(Bucket="backups")["Contents"]
+    assert [item["Size"] for item in contents] == [len(body)]
+
+
+# EBS snapshots
+
+
+def tagged_volume():
+    ec2 = boto3.client("ec2")
+    image = ec2.describe_images()["Images"][0]["ImageId"]
+    instance = ec2.run_instances(ImageId=image, MinCount=1, MaxCount=1)["Instances"][0]["InstanceId"]
+    volumes = ec2.describe_volumes(Filters=[{"Name": "attachment.instance-id", "Values": [instance]}])
+    volume = volumes["Volumes"][0]["VolumeId"]
+    ec2.create_tags(Resources=[volume], Tags=[{"Key": "Backup", "Value": "true"}])
+    return volume
+
+
+def managed_snapshots(job):
+    return list(job.iter_snapshots())
+
+
+def backup_dates(job):
+    return sorted(
+        tag["Value"] for snapshot in managed_snapshots(job) for tag in snapshot["Tags"] if tag["Key"] == "BackupDate"
+    )
+
+
+@pytest.fixture
+def dated_snapshots(job, monkeypatch):
+    """moto stamps every snapshot with the real time; date each one by the run that made it."""
+    listed = job.iter_snapshots
+
+    def dated():
+        for snapshot in listed():
+            day = next(tag["Value"] for tag in snapshot["Tags"] if tag["Key"] == "BackupDate")
+            yield {**snapshot, "StartTime": datetime.fromisoformat(day).replace(tzinfo=timezone.utc)}
+
+    monkeypatch.setattr(job, "iter_snapshots", dated)
+
+
+def test_second_run_on_the_same_day_creates_nothing(job):
+    tagged_volume()
+
+    assert job.run_snapshot_job(NOW)["snapshots_created"] == 1
+    assert job.run_snapshot_job(NOW)["snapshots_created"] == 0
+
+
+def test_newest_snapshots_survive_expiry(job, dated_snapshots):
+    volume = tagged_volume()
+    days = [NOW - timedelta(days=age) for age in (45, 44, 43, 42, 41)]
+    for day in days:
+        job.run_snapshot_job(day)
+    # The volume stops being backed up, so nothing newer will replace these.
+    boto3.client("ec2").delete_tags(Resources=[volume], Tags=[{"Key": "Backup"}])
+
+    job.run_snapshot_job(NOW)
+
+    assert backup_dates(job) == [day.date().isoformat() for day in days[-3:]]
+
+
+def test_failed_deletion_fails_the_job(job, dated_snapshots, monkeypatch):
+    tagged_volume()
+    monkeypatch.setenv("MIN_SNAPSHOTS_PER_VOLUME", "1")
+    for age in (40, 39):
+        job.run_snapshot_job(NOW - timedelta(days=age))
+    denied = failing(job.ec2.delete_snapshot, lambda args, kwargs: True, "UnauthorizedOperation")
+    monkeypatch.setattr(job.ec2, "delete_snapshot", denied)
+
+    with pytest.raises(RuntimeError):
+        job.run_snapshot_job(NOW)
+
+
+def test_snapshot_used_by_an_image_is_kept_without_failing(job, dated_snapshots, monkeypatch):
+    tagged_volume()
+    monkeypatch.setenv("MIN_SNAPSHOTS_PER_VOLUME", "1")
+    for age in (40, 39):
+        job.run_snapshot_job(NOW - timedelta(days=age))
+    in_use = failing(job.ec2.delete_snapshot, lambda args, kwargs: True, "InvalidSnapshot.InUse")
+    monkeypatch.setattr(job.ec2, "delete_snapshot", in_use)
+
+    result = job.run_snapshot_job(NOW)
+
+    assert result["snapshots_deleted"] == 0
+    assert len(managed_snapshots(job)) == 3
+
+
+def test_one_failing_volume_does_not_stop_the_others(job, monkeypatch):
+    tagged_volume()
+    tagged_volume()
+    calls = []
+
+    def first_call(args, kwargs):
+        calls.append(kwargs["VolumeId"])
+        return len(calls) == 1
+
+    monkeypatch.setattr(job.ec2, "create_snapshot", failing(job.ec2.create_snapshot, first_call, "SnapshotCreationPerVolumeRateExceeded"))
+
+    with pytest.raises(RuntimeError):
+        job.run_snapshot_job(NOW)
+
+    assert len(managed_snapshots(job)) == 1
+
+
+# Idle instances
+
+
+def test_idle_instances_are_stopped_only_when_enabled(job, monkeypatch):
+    ec2 = boto3.client("ec2")
+    image = ec2.describe_images()["Images"][0]["ImageId"]
+    instance = ec2.run_instances(ImageId=image, MinCount=1, MaxCount=1)["Instances"][0]["InstanceId"]
+    ec2.create_tags(Resources=[instance], Tags=[{"Key": "AutoStop", "Value": "true"}])
+    later = datetime.now(timezone.utc) + timedelta(hours=2)
+    boto3.client("cloudwatch").put_metric_data(
+        Namespace="AWS/EC2",
+        MetricData=[
+            {
+                "MetricName": "CPUUtilization",
+                "Dimensions": [{"Name": "InstanceId", "Value": instance}],
+                "Timestamp": later - timedelta(minutes=5 * sample),
+                "Value": 1.0,
+            }
+            for sample in range(1, 13)
+        ],
+    )
+
+    observed = job.run_idle_scan_job(later)
+    assert (observed["idle_candidates"], observed["instances_stopped"]) == (1, 0)
+
+    monkeypatch.setenv("ENABLE_IDLE_STOPPING", "true")
+    assert job.run_idle_scan_job(later)["instances_stopped"] == 1
