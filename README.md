@@ -8,11 +8,44 @@ Terraform provisions three scheduled Python Lambda functions with separate IAM r
 
 The source data shape is explicit: Terraform receives a map of source bucket names to allowed key prefixes; each Lambda has one job and one role. That keeps S3 read permissions separate from snapshot deletion and EC2 stop permissions.
 
+## See it work
+
+No AWS account is needed. With Python 3.12:
+
+```bash
+pip install -r requirements-dev.txt
+python scripts/demo.py
+```
+
+The real Lambda handler runs all three jobs against [moto](https://github.com/getmoto/moto), an in-memory stand-in for AWS:
+
+```text
+1. EBS snapshots (one attached volume tagged Backup=true, 5 expired snapshots)
+   first run:  created 1, deleted 2
+   second run: created 0, deleted 1
+   kept:       2020-01-04, 2020-01-05, 2026-11-30 (never fewer than the newest 3)
+
+2. S3 backup (3 objects)
+   first run:          copied 3
+   after changing one: copied 1, unchanged 2
+
+3. Idle instances
+   observe only:     1 idle candidate, 0 stopped
+   stopping enabled: 1 stopped
+     batch-idle    CPU    1%  [AutoStop]  -> stopped
+     web-busy      CPU   60%  [AutoStop]  -> running
+     db-protected  CPU    1%  [AutoStop, DoNotStop]  -> running
+     not-opted-in  CPU    1%  [no tags]  -> running
+```
+
+*Output from one local run; the date of the newest snapshot changes each day. The second snapshot run creates nothing, because today's snapshot exists, and can expire one more old one now that three newer snapshots are complete. IAM, schedules and real AWS behaviour are not exercised, so this is not evidence of a deployment.*
+
 ## Layout
 
 ```text
 .
 ├── lambda/lambda_function.py     # Job dispatcher and three scheduled handlers
+├── scripts/demo.py               # Run all three jobs locally, without AWS
 ├── scripts/invoke.sh             # Run one job on demand (Bash, AWS CLI)
 ├── tests/                        # pytest with moto
 ├── main.tf                       # S3 destination, roles, functions, schedules, alarms
