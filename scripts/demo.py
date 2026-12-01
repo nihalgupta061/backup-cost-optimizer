@@ -28,9 +28,24 @@ INSTANCES = (
     ("not-opted-in", {}, 1.0),
 )
 
-# Replace any real credentials, so that nothing here can reach AWS.
-os.environ.pop("AWS_PROFILE", None)
+# Job settings that this demo leaves at the Lambda's defaults.
+DEFAULTED_SETTINGS = (
+    "SNAPSHOT_RETENTION_DAYS",
+    "MIN_SNAPSHOTS_PER_VOLUME",
+    "BACKUP_PREFIX",
+    "MAX_OBJECTS_PER_RUN",
+    "IDLE_CPU_THRESHOLD_PERCENT",
+    "IDLE_WINDOW_MINUTES",
+    "MAX_INSTANCES_TO_STOP_PER_RUN",
+)
+
+# Ignore this computer's AWS and job settings, so that leftovers cannot change the
+# results and nothing here can reach AWS.
+for name in [name for name in os.environ if name.startswith("AWS_") or name in DEFAULTED_SETTINGS]:
+    del os.environ[name]
 os.environ.update(
+    AWS_CONFIG_FILE=os.devnull,
+    AWS_SHARED_CREDENTIALS_FILE=os.devnull,
     AWS_ACCESS_KEY_ID="demo",
     AWS_SECRET_ACCESS_KEY="demo",
     AWS_SESSION_TOKEN="demo",
