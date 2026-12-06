@@ -114,7 +114,7 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The tests run the jobs against [moto](https://github.com/getmoto/moto), an in-memory AWS stand-in that does not enforce IAM. The IAM tests only check the policy text. The GitHub Actions workflow also runs `shellcheck`, `terraform fmt -check` and `terraform validate`.
+The tests run the jobs against [moto](https://github.com/getmoto/moto), an in-memory AWS stand-in that does not enforce IAM. `tests/test_least_privilege.py` reads `main.tf` and fails if a role gains a permission this README does not describe, if deleting snapshots or stopping instances loses its tag condition, if idle stopping is on by default, or if the backup bucket stops being private, encrypted and versioned. It checks the policy text, not what AWS enforces. The GitHub Actions workflow also runs `shellcheck`, `terraform fmt -check` and `terraform validate`.
 
 ## Tear down
 
