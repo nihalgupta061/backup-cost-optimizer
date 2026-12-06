@@ -25,6 +25,12 @@ def actions(job):
     return {action for statement in STATEMENTS[job] for action in statement["Action"]}
 
 
+def shape(statement):
+    """(actions, resource) of a statement. An ARN is shortened to its service and what comes after the last colon."""
+    resource = statement["Resource"]
+    return tuple(sorted(statement["Action"])), resource if resource == "*" else (resource.split(":")[2], resource.split(":")[-1])
+
+
 def statement(job, action, resource_ending):
     found = [s for s in STATEMENTS[job] if action in s["Action"] and s["Resource"].endswith(resource_ending)]
     assert len(found) == 1, f"expected one {job} statement for {action} on ...{resource_ending}"
@@ -66,15 +72,52 @@ def test_every_job_runs_on_a_schedule():
 
 
 def test_each_job_can_only_do_its_own_work():
-    assert actions("snapshots") == {
-        "ec2:DescribeVolumes",
-        "ec2:DescribeSnapshots",
-        "ec2:CreateSnapshot",
-        "ec2:CreateTags",
-        "ec2:DeleteSnapshot",
-    }
-    assert actions("s3_backup") == {"s3:PutObject", "s3:PutObjectTagging", "s3:AbortMultipartUpload", "s3:ListBucket"}
-    assert actions("idle_scan") == {"ec2:DescribeInstances", "cloudwatch:GetMetricStatistics", "ec2:StopInstances"}
+    # Every statement of every job, in order. An extra statement or a changed resource fails here.
+    assert [shape(s) for s in STATEMENTS["snapshots"]] == [
+        (("ec2:DescribeSnapshots", "ec2:DescribeVolumes"), "*"),
+        (("ec2:CreateSnapshot",), ("ec2", "volume/*")),
+        (("ec2:CreateSnapshot",), ("ec2", "snapshot/*")),
+        (("ec2:CreateTags",), ("ec2", "snapshot/*")),
+        (("ec2:DeleteSnapshot",), ("ec2", "snapshot/*")),
+    ]
+    assert [shape(s) for s in STATEMENTS["s3_backup"]] == [
+        (("s3:AbortMultipartUpload", "s3:PutObject", "s3:PutObjectTagging"), ("s3", "${var.backup_bucket_name}/*")),
+        (("s3:ListBucket",), ("s3", "${var.backup_bucket_name}")),
+    ]
+    assert [shape(s) for s in STATEMENTS["idle_scan"]] == [
+        (("ec2:DescribeInstances",), "*"),
+        (("cloudwatch:GetMetricStatistics",), "*"),
+        (("ec2:StopInstances",), ("ec2", "instance/*")),
+    ]
+    assert all(s["Effect"] == "Allow" for job in JOBS for s in STATEMENTS[job])
+
+
+def test_the_roles_have_no_other_policy_and_the_small_policies_say_exactly_this():
+    policies = RESOURCES["aws_iam_role_policy"]
+
+    assert {kind for kind in RESOURCES if kind.startswith("aws_iam")} == {"aws_iam_role", "aws_iam_role_policy"}
+    assert set(policies) == {"job", "logging", "source_bucket_list", "source_bucket_read"}
+    assert set(RESOURCES["aws_iam_role"]["job"]) == {"for_each", "name", "assume_role_policy"}  # no managed or inline policy
+    assert squash(RESOURCES["aws_iam_role"]["job"]["assume_role_policy"]) == (
+        '${jsonencode({Version = "2012-10-17", Statement = [{Effect = "Allow", Action = "sts:AssumeRole", '
+        'Principal = {Service = "lambda.amazonaws.com"}}]})}'
+    )
+    assert squash(policies["job"]["policy"]) == '${jsonencode({Version = "2012-10-17", Statement = local.statements[each.key]})}'
+    assert squash(policies["logging"]["policy"]) == (
+        '${jsonencode({Version = "2012-10-17", Statement = [{Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], '
+        'Resource = "arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}'
+        ':log-group:/aws/lambda/${local.function_names[each.key]}:log-stream:*"}]})}'
+    )
+    assert squash(policies["source_bucket_list"]["policy"]) == (
+        '${jsonencode({Version = "2012-10-17", Statement = [{Effect = "Allow", Action = ["s3:ListBucket"], '
+        'Resource = "arn:${data.aws_partition.current.partition}:s3:::${each.key}", '
+        'Condition = {StringLike = {"s3:prefix" = length(each.value) == 0 ? [""] : each.value}}}]})}'
+    )
+    assert squash(policies["source_bucket_read"]["policy"]) == (
+        '${jsonencode({Version = "2012-10-17", Statement = [{Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectTagging"], '
+        'Resource = [for prefix in (length(each.value) == 0 ? [""] : each.value) : '
+        '"arn:${data.aws_partition.current.partition}:s3:::${each.key}/${prefix}*"]}]})}'
+    )
 
 
 def test_no_role_can_terminate_instances_or_delete_backups():
@@ -174,14 +217,27 @@ def test_the_backup_bucket_is_private_encrypted_versioned_and_kept_on_destroy():
     encryption = only("aws_s3_bucket_server_side_encryption_configuration")["rule"][0]
     assert encryption["apply_server_side_encryption_by_default"][0]["sse_algorithm"] == "AES256"
     assert only("aws_s3_bucket_versioning")["versioning_configuration"][0]["status"] == "Enabled"
-    policy = squash(only("aws_s3_bucket_policy")["policy"])
-    assert 'Effect = "Deny"' in policy and 'Principal = "*"' in policy and '"aws:SecureTransport" = "false"' in policy
+    assert squash(only("aws_s3_bucket_policy")["policy"]) == (
+        '${jsonencode({Version = "2012-10-17", Statement = [{Sid = "DenyInsecureTransport", Effect = "Deny", Principal = "*", '
+        'Action = "s3:*", Resource = [aws_s3_bucket.backups.arn, "${aws_s3_bucket.backups.arn}/*"], '
+        'Condition = {Bool = {"aws:SecureTransport" = "false"}}}]})}'
+    )
+    for kind in (
+        "aws_s3_bucket_public_access_block",
+        "aws_s3_bucket_ownership_controls",
+        "aws_s3_bucket_server_side_encryption_configuration",
+        "aws_s3_bucket_versioning",
+        "aws_s3_bucket_lifecycle_configuration",
+        "aws_s3_bucket_policy",
+    ):
+        assert only(kind)["bucket"] == "${aws_s3_bucket.backups.id}", f"{kind} must protect the backup bucket"
 
 
 def test_current_copies_never_expire_but_old_versions_do():
     (rule,) = RESOURCES["aws_s3_bucket_lifecycle_configuration"]["backups"]["rule"]
 
     assert rule["status"] == "Enabled"
+    assert rule["filter"] == [{}], "the rule must cover every object, not a prefix"
     assert "expiration" not in rule
     assert rule["noncurrent_version_expiration"][0]["noncurrent_days"] == "${var.object_retention_days}"
     assert rule["abort_incomplete_multipart_upload"][0]["days_after_initiation"] == 7
