@@ -61,7 +61,8 @@ def run_snapshot_job(now: datetime | None = None) -> dict[str, int]:
     for snapshot in owned_snapshots:
         tags = _tags_to_dict(snapshot.get("Tags", []))
         volume_id = tags.get("SourceVolumeId")
-        if tags.get("BackupDate") == today and volume_id:
+        # A snapshot that errored is not a backup, so today's volume is tried again.
+        if tags.get("BackupDate") == today and volume_id and snapshot.get("State") != "error":
             existing_by_volume.add(volume_id)
 
         expires_at = _parse_utc(tags.get("ExpiresAt"))
@@ -272,13 +273,23 @@ def run_idle_scan_job(now: datetime | None = None) -> dict[str, int]:
                 if stopping_enabled and len(stop_ids) < max_stops:
                     stop_ids.append(instance_id)
 
-    # Boto3 permits up to 100 instance IDs per call. The configurable cap defaults
-    # to 10 so an accidental tag change has a bounded effect.
-    for offset in range(0, len(stop_ids), 100):
-        batch = stop_ids[offset : offset + 100]
-        response = ec2.stop_instances(InstanceIds=batch)
+    # One call per instance: in a shared call, one refusal can fail every stop.
+    failures = 0
+    for instance_id in stop_ids:
+        try:
+            response = ec2.stop_instances(InstanceIds=[instance_id])
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"OperationNotPermitted", "UnsupportedOperation"}:
+                # Stop protection and one-time Spot instances refuse to stop. That is expected.
+                LOG.warning("Instance refuses to stop instance_id=%s", instance_id)
+            else:
+                failures += 1
+                LOG.exception("Could not stop instance_id=%s", instance_id)
+            continue
         stopped += len(response.get("StoppingInstances", []))
-        LOG.warning("Requested stop for instance_ids=%s", batch)
+        LOG.warning("Requested stop for instance_id=%s", instance_id)
+    if failures:
+        raise RuntimeError(f"Idle scan could not stop {failures} instance(s); stopped {stopped}")
 
     return {
         "instances_scanned": scanned,

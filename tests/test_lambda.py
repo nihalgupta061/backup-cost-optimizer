@@ -239,3 +239,72 @@ def test_idle_instances_are_stopped_only_when_enabled(job, monkeypatch):
 
     monkeypatch.setenv("ENABLE_IDLE_STOPPING", "true")
     assert job.run_idle_scan_job(later)["instances_stopped"] == 1
+
+
+def test_a_snapshot_that_errored_today_is_taken_again(job, monkeypatch):
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(Size=8, AvailabilityZone="us-east-1a")["VolumeId"]
+    broken = {
+        "SnapshotId": "snap-broken",
+        "VolumeId": volume,
+        "State": "error",
+        "StartTime": NOW,
+        "Tags": [{"Key": "SourceVolumeId", "Value": volume}, {"Key": "BackupDate", "Value": NOW.date().isoformat()}],
+    }
+    instance = ec2.run_instances(ImageId=ec2.describe_images()["Images"][0]["ImageId"], MinCount=1, MaxCount=1)
+    ec2.attach_volume(VolumeId=volume, InstanceId=instance["Instances"][0]["InstanceId"], Device="/dev/sdf")
+    ec2.create_tags(Resources=[volume], Tags=[{"Key": "Backup", "Value": "true"}])
+    monkeypatch.setattr(job, "iter_snapshots", lambda: iter([broken]))
+
+    assert job.run_snapshot_job(NOW)["snapshots_created"] == 1
+
+
+def idle_instances(count):
+    """Running AutoStop instances with an hour of 1% CPU, seen an hour after launch."""
+    ec2 = boto3.client("ec2")
+    reservation = ec2.run_instances(
+        ImageId=ec2.describe_images()["Images"][0]["ImageId"],
+        MinCount=count,
+        MaxCount=count,
+        TagSpecifications=[{"ResourceType": "instance", "Tags": [{"Key": "AutoStop", "Value": "true"}]}],
+    )
+    ids = [instance["InstanceId"] for instance in reservation["Instances"]]
+    later = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=2)
+    for instance_id in ids:
+        boto3.client("cloudwatch").put_metric_data(
+            Namespace="AWS/EC2",
+            MetricData=[
+                {
+                    "MetricName": "CPUUtilization",
+                    "Dimensions": [{"Name": "InstanceId", "Value": instance_id}],
+                    "Timestamp": later - timedelta(minutes=minutes),
+                    "Value": 1.0,
+                }
+                for minutes in range(3, 60, 5)
+            ],
+        )
+    return ec2, ids, later
+
+
+def state_of(ec2, instance_id):
+    found = ec2.describe_instances(InstanceIds=[instance_id])
+    return found["Reservations"][0]["Instances"][0]["State"]["Name"]
+
+
+@pytest.mark.parametrize("code", ["OperationNotPermitted", "UnsupportedOperation", "InternalError"])
+def test_one_instance_that_will_not_stop_does_not_save_the_others(job, monkeypatch, code):
+    ec2, (stubborn, other), later = idle_instances(2)
+    monkeypatch.setenv("ENABLE_IDLE_STOPPING", "true")
+    refuses = failing(job.ec2.stop_instances, lambda _, kwargs: stubborn in kwargs["InstanceIds"], code)
+    monkeypatch.setattr(job.ec2, "stop_instances", refuses)
+
+    if code == "InternalError":
+        # Unexpected errors still fail the run, so that the alarm fires.
+        with pytest.raises(RuntimeError):
+            job.run_idle_scan_job(later)
+    else:
+        # Stop protection and one-time Spot instances are expected refusals.
+        assert job.run_idle_scan_job(later)["instances_stopped"] == 1
+
+    assert state_of(ec2, stubborn) == "running"
+    assert state_of(ec2, other) != "running"
