@@ -325,6 +325,13 @@ resource "aws_lambda_function" "job" {
   ]
 }
 
+# No automatic retry for the idle scan: a retry would get a fresh stop allowance, so one
+# schedule tick could stop more than max_instances_to_stop_per_run. The next tick retries.
+resource "aws_lambda_function_event_invoke_config" "idle_scan" {
+  function_name          = aws_lambda_function.job["idle_scan"].function_name
+  maximum_retry_attempts = 0
+}
+
 resource "aws_cloudwatch_event_rule" "job" {
   for_each            = local.jobs
   name                = local.function_names[each.key]

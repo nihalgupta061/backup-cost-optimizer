@@ -241,3 +241,10 @@ def test_current_copies_never_expire_but_old_versions_do():
     assert "expiration" not in rule
     assert rule["noncurrent_version_expiration"][0]["noncurrent_days"] == "${var.object_retention_days}"
     assert rule["abort_incomplete_multipart_upload"][0]["days_after_initiation"] == 7
+
+
+def test_a_failed_idle_scan_is_not_retried_past_the_stop_cap():
+    config = RESOURCES["aws_lambda_function_event_invoke_config"]["idle_scan"]
+
+    assert config["function_name"] == '${aws_lambda_function.job["idle_scan"].function_name}'
+    assert config["maximum_retry_attempts"] == 0
