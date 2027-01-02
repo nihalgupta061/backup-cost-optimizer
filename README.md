@@ -93,6 +93,29 @@ scripts/invoke.sh idle-scan            # or snapshots, s3-backup
 scripts/invoke.sh s3-backup my-project # if you changed project_name
 ```
 
+## Restore
+
+A volume, as a new one beside the original:
+
+```bash
+aws ec2 describe-snapshots --owner-ids self --filters Name=tag:SourceVolumeId,Values=vol-REPLACE \
+  --query "sort_by(Snapshots,&StartTime)[].[SnapshotId,StartTime,State]" --output table
+aws ec2 create-volume --snapshot-id snap-REPLACE --availability-zone us-east-1a
+```
+
+Attach the new volume to an instance in that zone and mount it.
+
+An object:
+
+```bash
+aws s3 cp s3://BACKUP_BUCKET/scheduled-backups/SOURCE_BUCKET/path/file s3://SOURCE_BUCKET/path/file
+# An older copy: list the versions, then fetch one.
+aws s3api list-object-versions --bucket BACKUP_BUCKET --prefix scheduled-backups/SOURCE_BUCKET/path/file
+aws s3api get-object --bucket BACKUP_BUCKET --key scheduled-backups/SOURCE_BUCKET/path/file --version-id VERSION file
+```
+
+The tests cover the snapshot lookup and the object copy against moto. None of these commands has been run against AWS.
+
 ## Cost and teardown
 
 Snapshots, S3 storage and requests, Lambda, CloudWatch Logs and alarms can charge you. A stopped instance still pays for its disks and any Elastic IP.
