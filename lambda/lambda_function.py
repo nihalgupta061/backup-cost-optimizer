@@ -245,7 +245,7 @@ def run_idle_scan_job(now: datetime | None = None) -> dict[str, int]:
     idle = 0
     skipped = 0
     stopped = 0
-    stop_ids: list[str] = []
+    idle_ids: list[str] = []
 
     for page in candidates:
         for reservation in page.get("Reservations", []):
@@ -270,12 +270,15 @@ def run_idle_scan_job(now: datetime | None = None) -> dict[str, int]:
 
                 idle += 1
                 LOG.info("Idle candidate instance_id=%s stopping_enabled=%s", instance_id, stopping_enabled)
-                if stopping_enabled and len(stop_ids) < max_stops:
-                    stop_ids.append(instance_id)
+                if stopping_enabled:
+                    idle_ids.append(instance_id)
 
     # One call per instance: in a shared call, one refusal can fail every stop.
+    # A refused stop does not count toward the limit, or the same instance would block others every run.
     failures = 0
-    for instance_id in stop_ids:
+    for instance_id in idle_ids:
+        if stopped + failures >= max_stops:
+            break
         try:
             response = ec2.stop_instances(InstanceIds=[instance_id])
         except ClientError as error:

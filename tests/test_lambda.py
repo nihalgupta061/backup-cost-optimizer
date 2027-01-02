@@ -308,3 +308,51 @@ def test_one_instance_that_will_not_stop_does_not_save_the_others(job, monkeypat
 
     assert state_of(ec2, stubborn) == "running"
     assert state_of(ec2, other) != "running"
+
+
+def test_refused_stops_do_not_use_up_the_per_run_allowance(job, monkeypatch):
+    ec2, (stubborn, other), later = idle_instances(2)
+    monkeypatch.setenv("ENABLE_IDLE_STOPPING", "true")
+    monkeypatch.setenv("MAX_INSTANCES_TO_STOP_PER_RUN", "1")
+    refuses = failing(job.ec2.stop_instances, lambda _, kwargs: stubborn in kwargs["InstanceIds"], "OperationNotPermitted")
+    monkeypatch.setattr(job.ec2, "stop_instances", refuses)
+
+    assert job.run_idle_scan_job(later)["instances_stopped"] == 1
+    assert state_of(ec2, other) != "running"
+
+
+def test_one_run_never_stops_more_than_the_limit(job, monkeypatch):
+    ec2, ids, later = idle_instances(3)
+    monkeypatch.setenv("ENABLE_IDLE_STOPPING", "true")
+    monkeypatch.setenv("MAX_INSTANCES_TO_STOP_PER_RUN", "2")
+
+    result = job.run_idle_scan_job(later)
+
+    assert (result["idle_candidates"], result["instances_stopped"]) == (3, 2)
+    assert [state_of(ec2, instance_id) for instance_id in ids].count("running") == 1
+
+
+# Restore: the two paths in the README
+
+
+def test_a_deleted_source_object_can_be_copied_back_from_the_backup(job):
+    s3 = seed(1, body=b"original")
+    job.run_s3_backup_job()
+    s3.delete_object(Bucket="source", Key="exports/0.txt")
+
+    backup = {"Bucket": "backups", "Key": "scheduled-backups/source/exports/0.txt"}
+    s3.copy_object(Bucket="source", Key="exports/0.txt", CopySource=backup)
+
+    assert s3.get_object(Bucket="source", Key="exports/0.txt")["Body"].read() == b"original"
+
+
+def test_a_volume_can_be_rebuilt_from_the_snapshot_found_by_its_source_volume(job):
+    volume = tagged_volume()
+    job.run_snapshot_job(NOW)
+    ec2 = boto3.client("ec2")
+
+    found = ec2.describe_snapshots(OwnerIds=["self"], Filters=[{"Name": "tag:SourceVolumeId", "Values": [volume]}])
+    (snapshot,) = found["Snapshots"]
+    restored = ec2.create_volume(SnapshotId=snapshot["SnapshotId"], AvailabilityZone="us-east-1a")
+
+    assert restored["SnapshotId"] == snapshot["SnapshotId"]
